@@ -1590,6 +1590,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let env = ProcessInfo.processInfo.environment
         let isRunningUnderXCTest = isRunningUnderXCTest(env)
         let telemetryEnabled = TelemetrySettings.enabledForCurrentLaunch
+        // // CMUX_PATCH_V1_MEMORY_PRESSURE
+        CmuxMemoryPressureMonitor.shared.start()
+
 
 #if DEBUG
         // UI tests run on a shared VM user profile, so persisted shortcuts can drift and make
@@ -8730,5 +8733,77 @@ private extension NSWindow {
             return false
         }
         return hitWebView === webView
+    }
+}
+
+
+// // CMUX_PATCH_V1_MEMORY_PRESSURE
+/// Observes macOS memory pressure events to mitigate cmux issue #2871
+/// (70GB RAM runaway on long sessions). On pressure, purges WKWebsiteDataStore
+/// caches + URLCache and posts notification for other subsystems.
+@MainActor
+final class CmuxMemoryPressureMonitor {
+    static let shared = CmuxMemoryPressureMonitor()
+
+    static let pressureEventNotification = Notification.Name("cmux.memoryPressureEvent")
+
+    private var source: DispatchSourceMemoryPressure?
+    private var lastPurgeAt: Date?
+    private let minPurgeInterval: TimeInterval = 30
+
+    private init() {}
+
+    func start() {
+        guard source == nil else { return }
+        let s = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: DispatchQueue.main
+        )
+        s.setEventHandler { [weak self] in
+            guard let self else { return }
+            let mask = s.mask
+            Task { @MainActor in self.handlePressure(mask: mask) }
+        }
+        s.resume()
+        source = s
+        NSLog("cmux: memory pressure monitor installed (patch v1 / issue #2871)")
+    }
+
+    private func handlePressure(mask: DispatchSource.MemoryPressureEvent) {
+        let level = mask.contains(.critical) ? "CRITICAL" : "WARNING"
+        let physicalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1024 / 1024 / 1024
+        NSLog("cmux: memory pressure [\(level)] physical=\(String(format: "%.1f", physicalGB))GB")
+
+        let now = Date()
+        if !mask.contains(.critical),
+           let last = lastPurgeAt,
+           now.timeIntervalSince(last) < minPurgeInterval {
+            NSLog("cmux: memory pressure warning debounced")
+            return
+        }
+        lastPurgeAt = now
+
+        let cacheTypes: Set<String> = [
+            WKWebsiteDataTypeMemoryCache,
+            WKWebsiteDataTypeDiskCache,
+            WKWebsiteDataTypeOfflineWebApplicationCache,
+            WKWebsiteDataTypeFetchCache,
+            WKWebsiteDataTypeServiceWorkerRegistrations,
+        ]
+        WKWebsiteDataStore.default().removeData(
+            ofTypes: cacheTypes,
+            modifiedSince: .distantPast
+        ) { NSLog("cmux: WebKit caches purged under memory pressure") }
+
+        URLCache.shared.removeAllCachedResponses()
+
+        NotificationCenter.default.post(
+            name: Self.pressureEventNotification,
+            object: nil,
+            userInfo: [
+                "level": level,
+                "critical": mask.contains(.critical),
+            ]
+        )
     }
 }
